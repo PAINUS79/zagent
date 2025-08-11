@@ -1,4 +1,4 @@
-﻿# scripts/zchat.py — ZAgent chat orchestrator (identity-enforced)
+﻿# scripts/zchat.py  — chat-first orchestrator with reply + inline research reports
 import os, sys, json, time, subprocess, pathlib, re, threading, textwrap
 
 FRAMES_THINK = ["💬","🧭","🧠","⚙️","🧪","🚀","✨"]
@@ -12,7 +12,7 @@ def enable_ansi():
         h = kernel32.GetStdHandle(-11)
         mode = ctypes.c_uint()
         if kernel32.GetConsoleMode(h, ctypes.byref(mode)):
-            new = mode.value | 0x0004
+            new = mode.value | 0x0004   # ENABLE_VIRTUAL_TERMINAL_PROCESSING
             kernel32.SetConsoleMode(h, new)
             return True
     except Exception:
@@ -50,17 +50,6 @@ def read(path, default=""):
     try: return pathlib.Path(path).read_text(encoding="utf-8")
     except: return default
 
-# ---------- Identity prelude ----------
-def identity_prelude(root):
-    return read(root/".zagent/policies/identity.md", default="""
-You are ZAgent, Rob's local CLI assistant. Never claim to be Claude/Anthropic/OpenAI UI. If asked, model name is GPT-5 Thinking.
-""").strip()
-
-def compose_system(root, policy_text):
-    ident = identity_prelude(root)
-    return ident + "\n\n" + (policy_text or "")
-
-# ---------- HTTP chat ----------
 def _api_base_and_key():
     base = os.environ.get("COMPAT_BASE_URL") or "https://api.openrouter.ai/v1"
     key  = os.environ.get("COMPAT_API_KEY")
@@ -86,14 +75,10 @@ def llm_chat(system, user_payload, model=None, temperature=0):
         content = js["choices"][0]["message"]["content"]
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"HTTP {e.code}: {e.read().decode('utf-8',errors='ignore')}")
-    # post-filter: prevent brand confusion if model went off-script
-    content = re.sub(r"\bI'?m\s+Claude\b.*", "I'm ZAgent.", content, flags=re.I)
-    # try to extract JSON
     m = re.search(r"\{.*\}", content, re.S)
     if not m: raise RuntimeError("Model returned no JSON.")
     return json.loads(m.group(0))
 
-# ---------- Repo context ----------
 def git_status(root):
     try: return subprocess.check_output(["git","-c","color.ui=never","status","--porcelain"], cwd=root, text=True, stderr=subprocess.DEVNULL).strip()[:2000]
     except Exception: return ""
@@ -120,30 +105,24 @@ def snapshot_repo(root, max_files=120, max_bytes=4000):
         except Exception: pass
     return {"repo": root.name, "git_recent": git_recent(root), "tree": files[:max_files], "files": content}
 
-# ---------- Policies ----------
 def router_decide(root, history):
-    pol = read(root/".zagent/policies/router_system.md") or "Return JSON decision with agent/profile/command/mode/parallel/report/task and reply."
-    system = compose_system(root, pol)
+    system = read(root/".zagent/policies/router_system.md") or "Return JSON decision with agent/profile/command/mode/parallel/report/task and reply."
     ctx = {"repo": root.name, "git_status": git_status(root)}
     return llm_chat(system, {"history":history[-10:], "repo":ctx})
 
 def intent_questions(root, message):
-    pol = read(root/".zagent/policies/intent_questions.md") or "Return {reason, questions:[]}. Keep 2-4 precise questions."
-    system = compose_system(root, pol)
+    system = read(root/".zagent/policies/intent_questions.md") or "Return {reason, questions:[]}. Keep 2-4 precise questions."
     return llm_chat(system, {"message":message, "repo":root.name})
 
 def intent_decider(root, message, answers):
-    pol = read(root/".zagent/policies/intent_decider.md") or "Return full decision JSON for routing after clarification."
-    system = compose_system(root, pol)
+    system = read(root/".zagent/policies/intent_decider.md") or "Return full decision JSON for routing after clarification."
     return llm_chat(system, {"message":message, "answers":answers, "repo":root.name})
 
 def research_report(root, user_message):
-    pol = read(root/".zagent/policies/research_report.md") or "Return JSON report {title,summary,findings,recommendations,next_steps,optional_tasks}."
-    system = compose_system(root, pol)
+    system = read(root/".zagent/policies/research_report.md") or "Return JSON report {title,summary,findings,recommendations,next_steps,optional_tasks}."
     snap = snapshot_repo(root)
     return llm_chat(system, {"user_message":user_message, "repo_snapshot":snap}, temperature=0)
 
-# ---------- Tasks / subprocess ----------
 def write_task(root, task):
     tmpd = root/".zagent/tmp"; tmpd.mkdir(parents=True, exist_ok=True)
     name = f"chat-task-{int(time.time())}.yaml"; path = tmpd/name
@@ -211,7 +190,6 @@ def pretty_block(title, items):
         wrapped = textwrap.fill(it, width=100, subsequent_indent="   ")
         print(f"  {i}. {wrapped}")
 
-# ---------- Main loop ----------
 def main():
     root = find_root(os.getcwd())
     printc(f"chat on repo: {root.name}", "white"); print("Type 'exit' to quit.\n")
@@ -224,9 +202,7 @@ def main():
         history.append({"role":"user","content":msg})
 
         spin = Spinner(FRAMES_THINK, label="thinking…", color="white"); spin.start()
-        try:
-            pol = read(root/".zagent/policies/router_system.md")
-            decision = router_decide(root, history)
+        try: decision = router_decide(root, history)
         except Exception as e:
             spin.stop(); printc(f"[router error] {e}", "magenta"); continue
         spin.stop()
@@ -236,15 +212,12 @@ def main():
         reply = (decision.get("reply") or "").strip(); report = bool(decision.get("report", False))
 
         printc(f"{agent} ▷ {cmd} @ {prof}", col)
-        if reply:
-            # final post-filter in freeform replies
-            reply = re.sub(r"\bI'?m\s+Claude\b.*", "I'm ZAgent.", reply, flags=re.I)
-            printc(f"assistant> {reply}", col)
+        if reply: printc(f"assistant> {reply}", col)
 
         if cmd == "reply":      # pure chat
             continue
 
-        if agent == "intent":   # ask clarifiers
+        if agent == "intent":   # clarify
             try: qpack = intent_questions(root, msg)
             except Exception as e:
                 printc(f"[intent questions error] {e}", "magenta"); continue
@@ -261,11 +234,9 @@ def main():
                 prof  = decision.get("profile","dev"); col = color_for_agent(agent)
                 reply = (decision.get("reply") or "").strip(); report = bool(decision.get("report", False))
                 printc(f"{agent} ▷ {cmd} @ {prof}", col)
-                if reply:
-                    reply = re.sub(r"\bI'?m\s+Claude\b.*", "I'm ZAgent.", reply, flags=re.I)
-                    printc(f"assistant> {reply}", col)
+                if reply: printc(f"assistant> {reply}", col)
 
-        if agent == "researcher" and report:
+        if agent == "researcher" and report:   # inline research
             try:
                 spin = Spinner(FRAMES_THINK, label="analyzing…", color=col); spin.start()
                 rep = research_report(root, msg)
@@ -299,7 +270,7 @@ def main():
                     }
                     task_decision = {"agent":"build-buddy","profile": prof,"command":"tasks","mode":"supervised","parallel":1,"task": minimal}
                     rc = run_cli(root, "build-buddy", task_decision); printc(f"exit code: {rc}\n", "yellow")
-            return  # stop after inline report for clarity
+            continue
 
         rc = run_cli(root, agent, decision); printc(f"exit code: {rc}\n", col)
 
